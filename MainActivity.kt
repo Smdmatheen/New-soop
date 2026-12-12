@@ -1,0 +1,718 @@
+package com.example.soop
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.bluetooth.*
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.health.connect.AggregateRecordsRequest
+import android.health.connect.AggregateRecordsResponse
+import android.health.connect.HealthConnectException
+import android.health.connect.HealthConnectManager
+import android.health.connect.InsertRecordsResponse
+import android.health.connect.ReadRecordsRequestUsingFilters
+import android.health.connect.ReadRecordsResponse
+import android.health.connect.TimeInstantRangeFilter
+import android.health.connect.datatypes.*
+import android.health.connect.datatypes.Metadata
+import android.health.connect.datatypes.Record
+import android.health.connect.datatypes.units.Length
+import android.health.connect.datatypes.units.Mass
+import android.os.Build
+import android.os.Bundle
+import android.os.OutcomeReceiver
+import android.text.InputType
+import android.widget.EditText
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.time.Duration
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+private const val BAND_MAC = "07:81:00:00:42:BC"
+
+private fun uuid16(id: String) = UUID.fromString("0000$id-0000-1000-8000-00805f9b34fb")
+private val HR_SERVICE = uuid16("180d")
+private val HR_MEASUREMENT = uuid16("2a37")
+private val BATTERY_SERVICE = uuid16("180f")
+private val BATTERY_LEVEL = uuid16("2a19")
+private val CCCD = uuid16("2902")
+
+private val HEALTH_PERMISSIONS = listOf(
+    "READ_STEPS", "READ_DISTANCE", "READ_EXERCISE", "READ_SLEEP",
+    "READ_WEIGHT", "READ_HEIGHT", "WRITE_WEIGHT", "WRITE_HEIGHT"
+).map { "android.permission.health.$it" }
+
+@SuppressLint("MissingPermission")
+class MainActivity : Activity() {
+    private lateinit var battery: TextView
+    private val batteryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val batteryPoll = object : Runnable {
+        override fun run() {
+            gatt?.let { readBattery(it) }
+            batteryHandler.postDelayed(this, 60000L)
+        }
+    }
+    private lateinit var status: TextView
+    private lateinit var value: TextView
+    private lateinit var stats: TextView
+    private lateinit var graph: GraphView
+    private var gatt: BluetoothGatt? = null
+    private val readings = mutableListOf<Int>()
+    private lateinit var dashboard: ScrollView
+    private var detail: String? = null
+    private var detailPage: LinearLayout? = null
+    private val history by lazy { getSharedPreferences("heart_history", MODE_PRIVATE) }
+    private lateinit var stepRing: RingView
+    private lateinit var heartRing: RingView
+    private lateinit var sleepPreview: LinearLayout
+    private lateinit var steps: TextView
+    private lateinit var distance: TextView
+    private lateinit var workouts: TextView
+    private lateinit var sleep: TextView
+    private lateinit var weight: TextView
+    private lateinit var height: TextView
+
+    private val ink = Color.WHITE
+    private val grey = Color.rgb(152, 152, 159)
+    private val red = Color.rgb(232, 60, 90)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        setTheme(android.R.style.Theme_DeviceDefault_NoActionBar)
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        buildScreen()
+        intent.getStringExtra("widget_detail")?.let { openHistory(it) }
+
+        if (hasBluetooth()) connect()
+        val wanted = mutableListOf(Manifest.permission.BLUETOOTH_CONNECT)
+        if (Build.VERSION.SDK_INT >= 34) wanted += HEALTH_PERMISSIONS
+        val missing = wanted.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+    }
+
+    private fun hasBluetooth() = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+        PackageManager.PERMISSION_GRANTED
+
+    override fun onResume() {
+        super.onResume()
+        refreshHealth()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, perms: Array<String>, results: IntArray) {
+        if (hasBluetooth()) {
+            if (gatt == null) connect()
+        } else show("Bluetooth permission denied")
+        refreshHealth()
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun label(content: String, size: Float, color: Int, bold: Boolean = false) =
+        TextView(this).apply {
+            text = content
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun card(parent: LinearLayout, title: String, color: Int): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(28, 28, 30))
+                cornerRadius = dp(20).toFloat()
+            }
+            addView(label(title, 15f, color, true))
+        }
+        val params = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+        parent.addView(box, params)
+        return box
+    }
+
+    private fun buildScreen() {
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(20), dp(16), dp(20))
+        }
+        page.addView(label(SimpleDateFormat("EEEE, d MMMM", Locale.getDefault()).format(Date()), 14f, grey))
+        page.addView(label("Summary", 32f, ink, true))
+        status = label("Starting...", 14f, grey)
+        page.addView(status)
+        status.setOnClickListener {
+            gatt?.close()
+            if (hasBluetooth()) connect()
+            else requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), 1)
+        }
+
+        val heart = card(page, "\u2665 Heart rate", red)
+        value = label("-- bpm", 44f, ink, true)
+        heartRing = RingView(this, red, "--", "bpm", false)
+        heart.addView(heartRing, LinearLayout.LayoutParams(-1, dp(170)))
+        heart.addView(value)
+        value.visibility = View.GONE
+        graph = GraphView(this, readings, red)
+        heart.addView(graph, LinearLayout.LayoutParams(-1, dp(140)))
+        stats = label("Min --   Avg --   Max --", 14f, grey)
+        heart.addView(stats)
+        heart.setOnClickListener { openHistory("Heart rate") }
+
+        val activity = card(page, "Steps today", Color.rgb(255, 159, 10))
+        steps = label("--", 34f, ink, true)
+        distance = label("", 14f, grey)
+        stepRing = RingView(this, Color.rgb(140,222,72), "--", "of 8,000 steps", true)
+        activity.addView(stepRing, LinearLayout.LayoutParams(-1, dp(170)))
+        activity.addView(steps)
+        steps.textSize = 14f
+        activity.addView(distance)
+        activity.setOnClickListener { openHistory("Steps") }
+
+        workouts = label("--", 16f, ink)
+        card(page, "Workouts, last 7 days", Color.rgb(48, 209, 88)).addView(workouts)
+
+        sleep = label("--", 22f, ink)
+        card(page, "Last sleep", Color.rgb(125, 122, 255)).apply {
+            addView(sleep)
+            sleepPreview = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
+            addView(sleepPreview)
+            setOnClickListener { openHistory("Sleep") }
+        }
+
+        weight = label("--", 18f, ink)
+        val weightCard = card(page, "Weight  (tap to add)", Color.rgb(100, 210, 255))
+        weightCard.addView(weight)
+        weightCard.setOnClickListener { askNumber("Weight in kg", 20.0, 300.0) { saveWeight(it) } }
+
+        height = label("--", 18f, ink)
+        val heightCard = card(page, "Height  (tap to add)", Color.rgb(191, 90, 242))
+        heightCard.addView(height)
+        heightCard.setOnClickListener { askNumber("Height in cm", 50.0, 250.0) { saveHeight(it) } }
+
+        battery = label("Waiting for band connection", 18f, grey)
+        card(page, "Band battery", grey).addView(battery)
+
+        dashboard = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(page)
+        }
+        setContentView(dashboard)
+    }
+
+    private fun addReading(bpm: Int) = runOnUiThread {
+        if (bpm <= 0) return@runOnUiThread
+        recordHeart(bpm)
+        WidgetCache.put(this, "heart", bpm.toString())
+        readings.add(bpm)
+        if (readings.size > 60) readings.removeAt(0)
+        value.text = "$bpm bpm"
+        heartRing.update(bpm.toString(), 1f)
+        status.text = "Live"
+        stats.text = "Min ${readings.minOrNull()}   Avg ${readings.average().toInt()}   Max ${readings.maxOrNull()}"
+        graph.invalidate()
+    }
+
+    private fun recordHeart(bpm: Int) {
+        val key = LocalDate.now().toString()
+        val old = history.getString(key, null)?.split(",")?.mapNotNull { it.toLongOrNull() }
+        val a = if (old?.size == 4) old else listOf(bpm.toLong(), 0L, 0L, bpm.toLong())
+        history.edit().putString(key, "${minOf(a[0], bpm.toLong())},${a[1]+bpm},${a[2]+1},${maxOf(a[3], bpm.toLong())}").apply()
+    }
+
+    override fun onBackPressed() {
+        if (detail != null) {
+            detail = null
+            detailPage = null
+            setContentView(dashboard)
+            refreshHealth()
+        } else super.onBackPressed()
+    }
+
+    private fun openHistory(kind: String) {
+        detail = kind
+        val page = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(20), dp(16), dp(20))
+        }
+        detailPage = page
+        page.addView(label("‹  Summary", 18f, grey).apply { setOnClickListener { onBackPressed() } })
+        page.addView(label(kind, 32f, ink, true))
+        page.addView(label("Last 7 days · including today", 15f, grey))
+        page.addView(label("Refresh", 16f, ink, true).apply { setOnClickListener { openHistory(kind) } })
+        val color = when(kind) { "Heart rate" -> red; "Steps" -> Color.rgb(255,159,10); else -> Color.rgb(125,122,255) }
+        if (kind == "Heart rate") page.addView(label("Band readings recorded while connected to this app", 13f, grey))
+        if (kind == "Sleep") {
+            val target = label("Loading…", 16f, ink)
+            page.addView(target)
+            if (health() == null) target.text = "Needs Android 14" else read(SleepSessionRecord::class.java, daysAgo(7), target) { records ->
+                target.text = if (records.isEmpty()) "No sleep data available" else "Sleep sessions by wake-up date"
+                for (offset in 0L..6L) {
+                    val date = LocalDate.now().minusDays(offset)
+                    val box = card(page, date.format(DateTimeFormatter.ofPattern("EEE, d MMM")), color)
+                    val sessions = records.filter { it.endTime.atZone(ZoneId.systemDefault()).toLocalDate() == date }
+                    if (sessions.isEmpty()) box.addView(label("No data", 18f, grey))
+                    for (session in sessions) {
+                        box.addView(label(duration(Duration.between(session.startTime, session.endTime).toMinutes()), 26f, ink, true))
+                        val fmt = DateTimeFormatter.ofPattern("d MMM, HH:mm").withZone(ZoneId.systemDefault())
+                        box.addView(label("${fmt.format(session.startTime)} – ${fmt.format(session.endTime)}", 14f, grey))
+                        addSleepChart(box, session)
+                    }
+                }
+            }
+        } else for (offset in 0L..6L) {
+            val date = LocalDate.now().minusDays(offset)
+            val box = card(page, date.format(DateTimeFormatter.ofPattern("EEE, d MMM")), color)
+            val target = label("Loading…", 22f, ink, true)
+            box.addView(target)
+            if (kind == "Heart rate") {
+                val a = history.getString(date.toString(), null)?.split(",")?.mapNotNull { it.toLongOrNull() }
+                target.text = if (a?.size == 4 && a[2] > 0) "Min ${a[0]}   Avg ${a[1]/a[2]}   Max ${a[3]} bpm" else "No recorded data"
+            } else {
+                val start = date.atStartOfDay(ZoneId.systemDefault()).toInstant()
+                val end = minOf(date.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant(), Instant.now())
+                val ring = RingView(this, Color.rgb(140,222,72), "--", "of 8,000 steps", true)
+                box.addView(ring, LinearLayout.LayoutParams(-1, dp(130)))
+                val dist = label("", 14f, grey)
+                box.addView(dist)
+                dailyTotal(StepsRecord.STEPS_COUNT_TOTAL, start, end, target) { target.text = it?.let { n -> "$n steps" } ?: "No data"; ring.update(it?.toString() ?: "--", (it ?: 0L).toFloat()/8000f) }
+                dailyTotal(DistanceRecord.DISTANCE_TOTAL, start, end, dist) { dist.text = it?.let { n -> String.format(Locale.US, "%.2f km", n.inMeters / 1000) } ?: "Distance unavailable" }
+            }
+        }
+        setContentView(ScrollView(this).apply { setBackgroundColor(Color.BLACK); addView(page) })
+    }
+
+    private fun addSleepChart(box: LinearLayout, session: SleepSessionRecord) {
+        val stages = session.stages.sortedBy { it.startTime }
+        if (stages.isEmpty()) {
+            box.addView(label("Sleep stages not supplied by your device", 14f, grey))
+            return
+        }
+        val start = session.startTime
+        val end = session.endTime
+        val span = Duration.between(start, end).toMillis().coerceAtLeast(1L)
+        val segments = stages.mapNotNull {
+            val a = Duration.between(start, maxOf(start, it.startTime)).toMillis()
+            val b = Duration.between(start, minOf(end, it.endTime)).toMillis()
+            if (b <= a) null else SleepSegment(a.toFloat()/span, b.toFloat()/span, it.getType())
+        }
+        box.addView(SleepChart(this, segments), LinearLayout.LayoutParams(-1, dp(150)))
+        val fmt = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault())
+        box.addView(label("${fmt.format(start)} – ${fmt.format(end)}", 13f, grey))
+        val groups = listOf("Awake" to setOf(1,3,7), "REM" to setOf(6), "Light" to setOf(4), "Deep" to setOf(5), "Other / unspecified" to setOf(0,2))
+        for ((name, types) in groups) {
+            val fraction = segments.filter { it.type in types }.sumOf { (it.end-it.start).toDouble() }
+            val row = label("$name   ${if (fraction > 0) duration((fraction*span/60000).toLong()) else "Not recorded"}", 15f, sleepColor(types.first()))
+            box.addView(row)
+            val bar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+            bar.max = 1000
+            bar.progress = (fraction*1000).toInt().coerceIn(0,1000)
+            bar.progressTintList = android.content.res.ColorStateList.valueOf(sleepColor(types.first()))
+            box.addView(bar, LinearLayout.LayoutParams(-1, dp(10)))
+        }
+        box.addView(label("Stage bars show proportion of session time. Gaps are unrecorded.", 12f, grey))
+    }
+
+    private fun <T : Any> dailyTotal(type: AggregationType<T>, start: Instant, end: Instant, target: TextView, done: (T?) -> Unit) {
+        val manager = health()
+        if (manager == null) { target.text = "Needs Android 14"; return }
+        if (!end.isAfter(start)) { done(null); return }
+        val filter = TimeInstantRangeFilter.Builder().setStartTime(start).setEndTime(end).build()
+        val request = AggregateRecordsRequest.Builder<T>(filter).addAggregationType(type).build()
+        try {
+            manager.aggregate(request, mainExecutor, object : OutcomeReceiver<AggregateRecordsResponse<T>, HealthConnectException> {
+                override fun onResult(result: AggregateRecordsResponse<T>) = done(result.get(type))
+                override fun onError(error: HealthConnectException) { target.text = "No access" }
+            })
+        } catch (e: SecurityException) { target.text = "No access" }
+    }
+
+    private fun health(): HealthConnectManager? =
+        if (Build.VERSION.SDK_INT >= 34) getSystemService(HealthConnectManager::class.java) else null
+
+    private fun since(from: Instant) = TimeInstantRangeFilter.Builder()
+        .setStartTime(from)
+        .setEndTime(Instant.now())
+        .build()
+
+    private fun daysAgo(days: Long): Instant =
+        LocalDate.now().minusDays(days).atStartOfDay(ZoneId.systemDefault()).toInstant()
+
+    private fun day(time: Instant): String =
+        DateTimeFormatter.ofPattern("d MMM").withZone(ZoneId.systemDefault()).format(time)
+
+    private fun duration(minutes: Long) = "${minutes / 60}h ${minutes % 60}m"
+
+    // Totals are de-duplicated by Health Connect across phone and band
+    private fun <T : Any> total(
+        type: AggregationType<T>, target: TextView, done: (T?) -> Unit
+    ) {
+        val manager = health() ?: return
+        val request = AggregateRecordsRequest.Builder<T>(since(daysAgo(0)))
+            .addAggregationType(type)
+            .build()
+        manager.aggregate(request, mainExecutor,
+            object : OutcomeReceiver<AggregateRecordsResponse<T>, HealthConnectException> {
+                override fun onResult(result: AggregateRecordsResponse<T>) = done(result.get(type))
+                override fun onError(error: HealthConnectException) {
+                    target.text = "No access"
+                }
+            })
+    }
+
+    private fun <T : Record> read(
+        type: Class<T>, from: Instant, target: TextView, done: (List<T>) -> Unit
+    ) {
+        val manager = health() ?: return
+        val request = ReadRecordsRequestUsingFilters.Builder(type)
+            .setTimeRangeFilter(since(from))
+            .setAscending(false)
+            .setPageSize(100)
+            .build()
+        manager.readRecords(request, mainExecutor,
+            object : OutcomeReceiver<ReadRecordsResponse<T>, HealthConnectException> {
+                override fun onResult(result: ReadRecordsResponse<T>) = done(result.records)
+                override fun onError(error: HealthConnectException) {
+                    target.text = "No access"
+                }
+            })
+    }
+
+    private fun refreshHealth() {
+        if (health() == null) {
+            steps.text = "Needs Android 14"
+            return
+        }
+        total(StepsRecord.STEPS_COUNT_TOTAL, steps) {
+            WidgetCache.put(this, "steps", it?.toString() ?: "--")
+            steps.text = "${it ?: 0}"
+            stepRing.update(it?.toString() ?: "--", (it ?: 0L).toFloat() / 8000f)
+        }
+        total(DistanceRecord.DISTANCE_TOTAL, distance) {
+            distance.text = String.format(Locale.US, "%.2f km", (it?.inMeters ?: 0.0) / 1000)
+        }
+        read(ExerciseSessionRecord::class.java, daysAgo(6), workouts) { showWorkouts(it) }
+        read(SleepSessionRecord::class.java, daysAgo(7), sleep) { list ->
+            WidgetCache.put(this, "sleep", list.firstOrNull()?.let { duration(Duration.between(it.startTime, it.endTime).toMinutes()) } ?: "No data")
+            sleepPreview.removeAllViews()
+            list.firstOrNull()?.let { addSleepChart(sleepPreview, it) }
+            sleep.text = if (list.isEmpty()) "No sleep data" else
+                duration(Duration.between(list[0].startTime, list[0].endTime).toMinutes()) +
+                    "  (" + day(list[0].endTime) + ")"
+        }
+        read(WeightRecord::class.java, daysAgo(29), weight) { list ->
+            weight.text = if (list.isEmpty()) "No entries" else list.take(5).joinToString("\n") {
+                String.format(Locale.US, "%.1f kg", it.weight.inGrams / 1000) + "   " + day(it.time)
+            }
+        }
+        read(HeightRecord::class.java, daysAgo(29), height) { list ->
+            height.text = if (list.isEmpty()) "No entries" else
+                String.format(Locale.US, "%.0f cm", list[0].height.inMeters * 100)
+        }
+    }
+
+    private fun workoutName(type: Int) = when (type) {
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_WALKING -> "Walk / treadmill walk"
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_RUNNING,
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_RUNNING_TREADMILL -> "Running"
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_BIKING,
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_BIKING_STATIONARY -> "Cycling"
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_STRENGTH_TRAINING,
+        ExerciseSessionType.EXERCISE_SESSION_TYPE_WEIGHTLIFTING -> "Gym"
+        else -> "Other workout"
+    }
+
+    private fun showWorkouts(list: List<ExerciseSessionRecord>) {
+        val names = listOf("Walk / treadmill walk", "Running", "Cycling", "Gym", "Other workout")
+        val groups = list.groupBy { workoutName(it.exerciseType) }
+        workouts.text = names.joinToString("\n") { name ->
+            val items = groups[name].orEmpty()
+            val minutes = items.sumOf { Duration.between(it.startTime, it.endTime).toMinutes() }
+            "$name:  ${items.size}  (${duration(minutes)})"
+        }
+    }
+
+    private fun askNumber(title: String, min: Double, max: Double, save: (Double) -> Unit) {
+        if (health() == null) return
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val number = input.text.toString().toDoubleOrNull()
+                if (number != null && number in min..max) save(number)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveWeight(kg: Double) = save(
+        WeightRecord.Builder(Metadata.Builder().build(), Instant.now(), Mass.fromGrams(kg * 1000))
+            .build(), weight)
+
+    private fun saveHeight(cm: Double) = save(
+        HeightRecord.Builder(Metadata.Builder().build(), Instant.now(), Length.fromMeters(cm / 100))
+            .build(), height)
+
+    private fun save(record: Record, target: TextView) {
+        val manager = health() ?: return
+        manager.insertRecords(listOf(record), mainExecutor,
+            object : OutcomeReceiver<InsertRecordsResponse, HealthConnectException> {
+                override fun onResult(result: InsertRecordsResponse) = refreshHealth()
+                override fun onError(error: HealthConnectException) {
+                    target.text = "Could not save"
+                }
+            })
+    }
+
+    private fun connect() {
+        val adapter = getSystemService(BluetoothManager::class.java).adapter
+        if (adapter == null || !adapter.isEnabled) {
+            show("Turn on Bluetooth and reopen")
+            return
+        }
+        show("Connecting...")
+        gatt = adapter.getRemoteDevice(BAND_MAC)
+            .connectGatt(this, false, callback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private fun show(message: String) = runOnUiThread { status.text = message }
+
+    private val callback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                show("Connected")
+                g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                show("Disconnected ($status). Tap here to reconnect")
+                batteryHandler.removeCallbacks(batteryPoll)
+                runOnUiThread { battery.text = "Disconnected" }
+                g.close()
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val hr = g.getService(HR_SERVICE)?.getCharacteristic(HR_MEASUREMENT)
+            val descriptor = hr?.getDescriptor(CCCD)
+            if (hr == null || descriptor == null) {
+                show("Heart rate not found")
+                startBatteryPolling(g)
+                return
+            }
+            g.setCharacteristicNotification(hr, true)
+            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            if (!g.writeDescriptor(descriptor)) startBatteryPolling(g)
+            show("Waiting for heart rate...")
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            startBatteryPolling(g)
+        }
+
+        override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            if (characteristic.uuid == BATTERY_LEVEL && status == BluetoothGatt.GATT_SUCCESS) acceptBattery(value)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (characteristic.uuid == BATTERY_LEVEL && status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.let { acceptBattery(it) }
+        }
+
+        @Deprecated("Deprecated in API 33")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            if (c.uuid != HR_MEASUREMENT) return
+            val bytes = c.value
+            if (bytes.size < 2) return
+            var bpm = bytes[1].toInt() and 0xFF
+            // Flag bit 0 set means the value is 16-bit
+            if (bytes[0].toInt() and 1 == 1 && bytes.size >= 3) {
+                bpm = bpm or ((bytes[2].toInt() and 0xFF) shl 8)
+            }
+            addReading(bpm)
+        }
+    }
+
+    private fun startBatteryPolling(g: BluetoothGatt) {
+        batteryHandler.post {
+            batteryHandler.removeCallbacks(batteryPoll)
+            if (g.getService(BATTERY_SERVICE)?.getCharacteristic(BATTERY_LEVEL) == null) {
+                battery.text = "Battery service not exposed by band"
+            } else {
+                batteryPoll.run()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun readBattery(g: BluetoothGatt) {
+        val c = g.getService(BATTERY_SERVICE)?.getCharacteristic(BATTERY_LEVEL) ?: return
+        if (!g.readCharacteristic(c)) battery.text = "Battery read unavailable; retrying"
+    }
+
+    private fun acceptBattery(bytes: ByteArray) {
+        val percent = bytes.firstOrNull()?.toInt()?.and(255) ?: return
+        if (percent !in 0..100) return
+        runOnUiThread {
+            battery.text = "$percent%"
+            WidgetCache.put(this, "battery", percent.toString())
+        }
+    }
+
+    override fun onDestroy() {
+        batteryHandler.removeCallbacks(batteryPoll)
+        gatt?.close()
+        super.onDestroy()
+    }
+}
+
+private class GraphView(context: Context, private val data: List<Int>, lineColor: Int) : View(context) {
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = lineColor
+        style = Paint.Style.STROKE
+        strokeWidth = 3 * resources.displayMetrics.density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (data.size < 2) return
+        val low = data.minOf { it } - 5
+        val high = data.maxOf { it } + 5
+        val path = Path()
+        data.forEachIndexed { i, bpm ->
+            val x = 8f + i * (width - 16f) / (data.size - 1)
+            val y = height - (bpm - low) * height.toFloat() / (high - low)
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        canvas.drawPath(path, line)
+    }
+}
+
+private class RingView(context: Context, private val accent: Int, private var number: String, private val subtitle: String, private val goal: Boolean) : View(context) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    fun update(text: String, progress: Float) { number = text; fraction = progress.coerceIn(0f,1f); invalidate() }
+    private var fraction = 0f
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        val cx = width/2f; val cy = height/2f
+        val r = minOf(cx,cy)-12*d
+        if (r <= 0) return
+        p.style = Paint.Style.STROKE; p.strokeWidth = 10*d; p.strokeCap = Paint.Cap.ROUND
+        p.color = Color.rgb(55,55,60); canvas.drawCircle(cx,cy,r,p)
+        p.color = accent
+        if (fraction > 0) canvas.drawArc(cx-r,cy-r,cx+r,cy+r,-90f,360f*fraction,false,p)
+        p.style = Paint.Style.FILL; p.textAlign = Paint.Align.CENTER; p.typeface = Typeface.DEFAULT_BOLD
+        p.color = Color.WHITE; p.textSize = 30*d; canvas.drawText(number,cx,cy+4*d,p)
+        p.typeface = Typeface.DEFAULT; p.textSize = 12*d; p.color = Color.LTGRAY
+        canvas.drawText(subtitle,cx,cy+23*d,p)
+        if (goal && number != "--") { p.color = accent; canvas.drawText("${(fraction*100).toInt()}%",cx,cy-26*d,p) }
+    }
+}
+private data class SleepSegment(val start: Float, val end: Float, val type: Int)
+private fun sleepColor(type: Int): Int = when(type) {
+    1,3,7 -> Color.rgb(245,163,109)
+    6 -> Color.rgb(166,182,255)
+    4 -> Color.rgb(119,121,238)
+    5 -> Color.rgb(86,77,190)
+    else -> Color.GRAY
+}
+private class SleepChart(context: Context, private val segments: List<SleepSegment>) : View(context) {
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    override fun onDraw(canvas: Canvas) {
+        val d = resources.displayMetrics.density
+        val left = 52*d; val w = (width-left-4*d).coerceAtLeast(1f); val h = height/5f
+        val names = listOf("Awake", "REM", "Light", "Deep", "Other")
+        p.textSize = 11*d
+        for (i in names.indices) {
+            val y = i*h+h/2
+            p.color = Color.LTGRAY; canvas.drawText(names[i],0f,y+4*d,p)
+            p.color = Color.rgb(55,55,60); canvas.drawLine(left,y,left+w,y,p)
+        }
+        for (s in segments) {
+            val lane = when(s.type) { 1,3,7 -> 0; 6 -> 1; 4 -> 2; 5 -> 3; else -> 4 }
+            p.color = sleepColor(s.type)
+            canvas.drawRoundRect(left+s.start*w,lane*h+3*d,left+s.end*w,(lane+1)*h-3*d,3*d,3*d,p)
+        }
+    }
+}
+
+private object WidgetCache {
+    fun put(context: Context, key: String, value: String) {
+        val prefs = context.getSharedPreferences("widget_cache", Context.MODE_PRIVATE)
+        prefs.edit().putString(key, value).putString(key+"_date", LocalDate.now().toString()).putLong(key+"_time", System.currentTimeMillis()).apply()
+        // Limit redraws during frequent Bluetooth notifications.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (key != "heart" || now - lastHeart >= 15000L) {
+            if (key == "heart") lastHeart = now
+            val manager = android.appwidget.AppWidgetManager.getInstance(context)
+            val provider = when(key) { "heart" -> HeartWidget(); "sleep" -> SleepWidget(); "battery" -> BatteryWidget(); else -> StepsWidget() }
+            provider.onUpdate(context, manager, manager.getAppWidgetIds(android.content.ComponentName(context, provider.javaClass)))
+            val activity = ActivityWidget()
+            activity.onUpdate(context, manager, manager.getAppWidgetIds(android.content.ComponentName(context, ActivityWidget::class.java)))
+        }
+    }
+    private var lastHeart = -15000L
+}
+
+abstract class HealthWidget(private val kind: String) : android.appwidget.AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: android.appwidget.AppWidgetManager, ids: IntArray) {
+        val prefs = context.getSharedPreferences("widget_cache", Context.MODE_PRIVATE)
+        val key = when(kind) { "Heart rate" -> "heart"; "Sleep" -> "sleep"; "Band battery" -> "battery"; else -> "steps" }
+        val raw = if (key == "steps" && prefs.getString("steps_date", "") != LocalDate.now().toString()) "--" else prefs.getString(key, "--") ?: "--"
+        val bitmap = android.graphics.Bitmap.createBitmap(400, 400, android.graphics.Bitmap.Config.ARGB_8888)
+        val c = Canvas(bitmap)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.color = Color.rgb(30,30,34); c.drawRoundRect(0f,0f,400f,400f,48f,48f,p)
+        fun text(s: String, y: Float, size: Float, color: Int) {
+            p.style = Paint.Style.FILL; p.color = color; p.textSize = size; p.textAlign = Paint.Align.CENTER; p.typeface = Typeface.create("sans-serif", Typeface.BOLD); c.drawText(s,200f,y,p)
+        }
+        val green = Color.rgb(165,245,50); val pink = Color.rgb(255,82,120); val purple = Color.rgb(166,155,255)
+        val accent = when(key) { "heart" -> pink; "sleep" -> purple; else -> green }
+        text(if(kind == "Activity") "Daily activity" else kind, 52f, 28f, accent)
+        if (key == "steps") {
+            p.style = Paint.Style.STROKE; p.strokeWidth = 18f; p.strokeCap = Paint.Cap.ROUND; p.color = Color.rgb(58,65,48)
+            c.drawCircle(200f,190f,105f,p); p.color = green
+            c.drawArc(95f,85f,305f,295f,-90f,360f*((raw.toFloatOrNull() ?: 0f)/8000f).coerceIn(0f,1f),false,p)
+            text(raw,205f,48f,Color.WHITE); text("/ 8,000",240f,24f,Color.LTGRAY)
+            text(if(kind == "Activity") "Steps goal" else "Steps today",338f,24f,Color.LTGRAY)
+        } else {
+            text(if(key == "battery" && raw != "--") "$raw%" else raw,200f,if(key == "sleep") 43f else 76f,Color.WHITE)
+            text(when(key) { "heart" -> "bpm · last reading"; "battery" -> "Last battery reading"; else -> "Last sleep session" },250f,24f,Color.LTGRAY)
+        }
+        val time = prefs.getLong(key+"_time",0L)
+        text(if(time == 0L || raw == "--") "Open app to sync" else "Synced " + SimpleDateFormat("dd MMM HH:mm", Locale.getDefault()).format(Date(time)),378f,19f,Color.LTGRAY)
+        for(id in ids) {
+            val views = android.widget.RemoteViews(context.packageName,R.layout.health_widget)
+            views.setImageViewBitmap(R.id.widget_image,bitmap)
+            val intent = android.content.Intent(context,MainActivity::class.java).apply { if(kind != "Activity" && kind != "Band battery") putExtra("widget_detail",kind) }
+            views.setOnClickPendingIntent(R.id.widget_image,android.app.PendingIntent.getActivity(context,id,intent,android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE))
+            manager.updateAppWidget(id,views)
+        }
+    }
+}
+class StepsWidget : HealthWidget("Steps")
+class HeartWidget : HealthWidget("Heart rate")
+class SleepWidget : HealthWidget("Sleep")
+class ActivityWidget : HealthWidget("Activity")
+
+class BatteryWidget : HealthWidget("Band battery")
