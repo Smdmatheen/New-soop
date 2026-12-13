@@ -26,12 +26,27 @@ jobs:
           mkdir -p src
           cp MainActivity.kt src/
 
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Build APK with persistent signing
+        env:
+          SOOP_KEYSTORE_BASE64: ${{ secrets.SOOP_KEYSTORE_BASE64 }}
+          SOOP_KEYSTORE_PASSWORD: ${{ secrets.SOOP_KEYSTORE_PASSWORD }}
+          SOOP_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SOOP_KEYSTORE_BASE64" ] || [ -z "$SOOP_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Configure SOOP_KEYSTORE_BASE64 and SOOP_KEYSTORE_PASSWORD repository secrets first."
+            exit 1
+          fi
+          export SOOP_VERSION_CODE=$((1000 + SOOP_VERSION_CODE))
+          export SOOP_KEYSTORE_PATH="$RUNNER_TEMP/soop-beta.jks"
+          trap 'rm -f "$SOOP_KEYSTORE_PATH"' EXIT
+          umask 077
+          printf '%s' "$SOOP_KEYSTORE_BASE64" | base64 --decode > "$SOOP_KEYSTORE_PATH"
+          gradle assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SOOP-V7.1-Beta
+          name: SOOP-V7.3-Beta-${{ github.run_number }}
           path: build/outputs/apk/debug/*.apk
           if-no-files-found: error
