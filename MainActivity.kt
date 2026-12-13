@@ -208,6 +208,10 @@ class MainActivity : Activity() {
         page.addView(label("Summary", 32f, ink, true))
         status = label("Starting...", 14f, grey)
         page.addView(status)
+        page.addView(label("Bluetooth diagnostics ›", 16f, ink, true).apply {
+            setPadding(0, dp(12), 0, dp(12))
+            setOnClickListener { openBleDiagnostics() }
+        })
         status.setOnClickListener {
             gatt?.close()
             if (hasBluetooth()) connect()
@@ -679,9 +683,30 @@ class MainActivity : Activity() {
 
     private fun show(message: String) = runOnUiThread { status.text = message }
 
+    private val bleEvents = java.util.ArrayDeque<String>()
+    private fun rememberBle(message: String) {
+        synchronized(bleEvents) {
+            if (bleEvents.size >= 150) bleEvents.removeFirst()
+            bleEvents.addLast(message)
+        }
+    }
+    private fun openBleDiagnostics() {
+        val snapshot = synchronized(bleEvents) { bleEvents.joinToString("\n") }
+        val body = TextView(this).apply {
+            text = if (snapshot.isEmpty()) "No Bluetooth events yet." else snapshot
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setTextIsSelectable(true)
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        AlertDialog.Builder(this).setTitle("Bluetooth diagnostics (passive)")
+            .setView(scroll).setPositiveButton("Close", null)
+            .setNeutralButton("Refresh") { _, _ -> openBleDiagnostics() }.show()
+    }
+
     // Passive diagnostics only: no proprietary BLE commands or extra subscriptions.
     private fun diagnosticBle(event: String, uuid: UUID, data: ByteArray) {
         val hex = data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        rememberBle("$event uuid=$uuid length=${data.size} data=$hex")
         Log.d("SOOP_BLE_DIAG", "$event uuid=$uuid length=${data.size} data=$hex")
         if (uuid == SoopProtocol.primaryCommand || uuid == SoopProtocol.primaryData ||
             uuid == SoopProtocol.secondaryNotify) {
@@ -693,6 +718,7 @@ class MainActivity : Activity() {
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            rememberBle("CONNECTION state=$newState status=$status")
             Log.d("SOOP_BLE_DIAG", "CONNECTION state=$newState status=$status")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 show("Connected")
@@ -714,6 +740,7 @@ class MainActivity : Activity() {
                     Log.d("SOOP_BLE_DIAG", "CHAR uuid=${characteristic.uuid} properties=${characteristic.properties}")
                 }
             }
+            rememberBle("Services: primary=${g.getService(SoopProtocol.primaryService) != null}, secondary=${g.getService(SoopProtocol.secondaryService) != null}")
             Log.d("SOOP_BLE_DIAG", "PROTOCOL primaryPresent=${g.getService(SoopProtocol.primaryService) != null} secondaryPresent=${g.getService(SoopProtocol.secondaryService) != null}")
             val hr = g.getService(HR_SERVICE)?.getCharacteristic(HR_MEASUREMENT)
             val descriptor = hr?.getDescriptor(CCCD)
