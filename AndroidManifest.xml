@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.health.WRITE_HEIGHT" />
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="android.permission.health.WRITE_EXERCISE" />
-    <application android:label="SOOP HR" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <application android:label="SOOP V7.1 Beta" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
         <receiver android:name=".WorkoutReceiver" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
