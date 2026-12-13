@@ -11,8 +11,22 @@ android {
         applicationId 'com.example.soop.beta'
         minSdk 31
         targetSdk 34
-        versionCode 71
-        versionName '7.1-beta'
+        versionCode (System.getenv('SOOP_VERSION_CODE') ?: '73').toInteger()
+        versionName '7.3-beta'
+    }
+
+    signingConfigs {
+        persistentBeta {
+            storeFile file(System.getenv('SOOP_KEYSTORE_PATH') ?: 'soop-beta.jks')
+            storePassword System.getenv('SOOP_KEYSTORE_PASSWORD')
+            keyAlias 'soop-beta'
+            keyPassword System.getenv('SOOP_KEYSTORE_PASSWORD')
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.persistentBeta
+        }
     }
 
     sourceSets {
