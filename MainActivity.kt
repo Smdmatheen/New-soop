@@ -684,36 +684,112 @@ class MainActivity : Activity() {
     private fun show(message: String) = runOnUiThread { status.text = message }
 
     private val bleEvents = java.util.ArrayDeque<String>()
+    private var lastHrPacket = ""
+    private var hrPacketCount = 0L
+    private var hrRepeatCount = 0L
+    private var lastHrTime = ""
+    private fun timestamp() = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
     private fun rememberBle(message: String) {
         synchronized(bleEvents) {
-            if (bleEvents.size >= 150) bleEvents.removeFirst()
-            bleEvents.addLast(message)
+            if (bleEvents.size >= 300) bleEvents.removeFirst()
+            bleEvents.addLast("${timestamp()} $message")
         }
     }
     private fun openBleDiagnostics() {
-        val snapshot = synchronized(bleEvents) { bleEvents.joinToString("\n") }
+        val snapshot = synchronized(bleEvents) {
+            "HR packets=$hrPacketCount consecutive identical=$hrRepeatCount\nLast HR: $lastHrTime $lastHrPacket\n\n" +
+                bleEvents.joinToString("\n")
+        }
         val body = TextView(this).apply {
-            text = if (snapshot.isEmpty()) "No Bluetooth events yet." else snapshot
+            text = snapshot
             setPadding(dp(16), dp(12), dp(16), dp(12))
             setTextIsSelectable(true)
         }
         val scroll = ScrollView(this).apply { addView(body) }
-        AlertDialog.Builder(this).setTitle("Bluetooth diagnostics (passive)")
+        AlertDialog.Builder(this).setTitle("Bluetooth diagnostics V7.2")
             .setView(scroll).setPositiveButton("Close", null)
+            .setNegativeButton("Copy") { _, _ ->
+                getSystemService(android.content.ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("SOOP diagnostics", snapshot))
+            }
             .setNeutralButton("Refresh") { _, _ -> openBleDiagnostics() }.show()
     }
 
-    // Passive diagnostics only: no proprietary BLE commands or extra subscriptions.
     private fun diagnosticBle(event: String, uuid: UUID, data: ByteArray) {
         val hex = data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        if (uuid == HR_MEASUREMENT) {
+            synchronized(bleEvents) {
+                hrPacketCount++
+                hrRepeatCount = if (lastHrPacket == hex) hrRepeatCount + 1 else 1
+                lastHrPacket = hex
+                lastHrTime = timestamp()
+            }
+            return
+        }
         rememberBle("$event uuid=$uuid length=${data.size} data=$hex")
         Log.d("SOOP_BLE_DIAG", "$event uuid=$uuid length=${data.size} data=$hex")
         if (uuid == SoopProtocol.primaryCommand || uuid == SoopProtocol.primaryData ||
             uuid == SoopProtocol.secondaryNotify) {
             val frame = SoopProtocol.decodeCandidate(data)
-            Log.d("SOOP_BLE_DIAG", if (frame == null) "PROTOCOL unclassified frame"
+            rememberBle(if (frame == null) "PROTOCOL unclassified frame"
                 else "PROTOCOL candidate group=${frame.group} command=${frame.command} payloadBytes=${frame.payload.size}")
         }
+    }
+
+    // All subscription state is confined to the main handler.
+    private val subscriptions = java.util.ArrayDeque<Pair<BluetoothGattCharacteristic, Boolean>>()
+    private var pendingDescriptor: BluetoothGattDescriptor? = null
+    private var subscriptionGatt: BluetoothGatt? = null
+    private var subscriptionTimeout: Runnable? = null
+
+    private fun clearSubscriptions() {
+        subscriptionTimeout?.let { batteryHandler.removeCallbacks(it) }
+        subscriptionTimeout = null
+        pendingDescriptor = null
+        subscriptions.clear()
+        subscriptionGatt = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun subscribeNext(g: BluetoothGatt) {
+        if (subscriptionGatt !== g || gatt !== g || pendingDescriptor != null) return
+        while (subscriptions.isNotEmpty()) {
+            val (c, indicate) = subscriptions.removeFirst()
+            val d = c.getDescriptor(CCCD)
+            val property = if (indicate) BluetoothGattCharacteristic.PROPERTY_INDICATE else BluetoothGattCharacteristic.PROPERTY_NOTIFY
+            if (d == null || c.properties and property == 0) {
+                rememberBle("SUBSCRIBE unavailable ${c.uuid}")
+                continue
+            }
+            if (!g.setCharacteristicNotification(c, true)) {
+                rememberBle("SUBSCRIBE local failure ${c.uuid}")
+                continue
+            }
+            val bytes = if (indicate) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            pendingDescriptor = d
+            val started = if (Build.VERSION.SDK_INT >= 33)
+                g.writeDescriptor(d, bytes) == BluetoothStatusCodes.SUCCESS
+            else { d.value = bytes; g.writeDescriptor(d) }
+            if (!started) {
+                pendingDescriptor = null
+                g.setCharacteristicNotification(c, false)
+                rememberBle("SUBSCRIBE write rejected ${c.uuid}")
+                continue
+            }
+            rememberBle("SUBSCRIBE queued ${c.uuid} indicate=$indicate")
+            val timeout = Runnable {
+                if (subscriptionGatt === g && pendingDescriptor === d) {
+                    rememberBle("SUBSCRIBE timeout ${c.uuid}; disconnecting to avoid overlapping GATT operations")
+                    clearSubscriptions()
+                    g.disconnect()
+                }
+            }
+            subscriptionTimeout = timeout
+            batteryHandler.postDelayed(timeout, 10000L)
+            return
+        }
+        clearSubscriptions()
+        startBatteryPolling(g)
     }
 
     private val callback = object : BluetoothGattCallback() {
@@ -725,9 +801,15 @@ class MainActivity : Activity() {
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 show("Disconnected ($status). Tap here to reconnect")
-                batteryHandler.removeCallbacks(batteryPoll)
-                runOnUiThread { battery.text = "Disconnected" }
-                g.close()
+                batteryHandler.post {
+                    if (gatt === g) {
+                        clearSubscriptions()
+                        batteryHandler.removeCallbacks(batteryPoll)
+                        battery.text = "Disconnected"
+                        gatt = null
+                    }
+                    g.close()
+                }
             }
         }
 
@@ -742,22 +824,41 @@ class MainActivity : Activity() {
             }
             rememberBle("Services: primary=${g.getService(SoopProtocol.primaryService) != null}, secondary=${g.getService(SoopProtocol.secondaryService) != null}")
             Log.d("SOOP_BLE_DIAG", "PROTOCOL primaryPresent=${g.getService(SoopProtocol.primaryService) != null} secondaryPresent=${g.getService(SoopProtocol.secondaryService) != null}")
-            val hr = g.getService(HR_SERVICE)?.getCharacteristic(HR_MEASUREMENT)
-            val descriptor = hr?.getDescriptor(CCCD)
-            if (hr == null || descriptor == null) {
-                show("Heart rate not found")
-                startBatteryPolling(g)
-                return
+            batteryHandler.post {
+                if (gatt !== g) return@post
+                clearSubscriptions()
+                batteryHandler.removeCallbacks(batteryPoll)
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    rememberBle("Service discovery failed status=$status")
+                    show("Service discovery failed")
+                    return@post
+                }
+                subscriptionGatt = g
+                fun enqueue(service: UUID, characteristic: UUID, indicate: Boolean) {
+                    val c = g.getService(service)?.getCharacteristic(characteristic)
+                    if (c == null) rememberBle("SUBSCRIBE missing $characteristic")
+                    else subscriptions.addLast(c to indicate)
+                }
+                enqueue(HR_SERVICE, HR_MEASUREMENT, false)
+                enqueue(SoopProtocol.secondaryService, SoopProtocol.secondaryNotify, false)
+                enqueue(SoopProtocol.primaryService, SoopProtocol.primaryCommand, true)
+                enqueue(SoopProtocol.primaryService, SoopProtocol.primaryData, true)
+                show("Waiting for heart rate...")
+                subscribeNext(g)
             }
-            g.setCharacteristicNotification(hr, true)
-            descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            if (!g.writeDescriptor(descriptor)) startBatteryPolling(g)
-            show("Waiting for heart rate...")
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-            Log.d("SOOP_BLE_DIAG", "DESCRIPTOR_WRITE uuid=${descriptor.uuid} status=$status")
-            startBatteryPolling(g)
+            batteryHandler.post {
+                if (subscriptionGatt !== g || pendingDescriptor !== descriptor) return@post
+                subscriptionTimeout?.let { batteryHandler.removeCallbacks(it) }
+                subscriptionTimeout = null
+                pendingDescriptor = null
+                rememberBle("SUBSCRIBE result ${descriptor.characteristic.uuid} status=$status")
+                if (status != BluetoothGatt.GATT_SUCCESS)
+                    g.setCharacteristicNotification(descriptor.characteristic, false)
+                subscribeNext(g)
+            }
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
@@ -774,7 +875,14 @@ class MainActivity : Activity() {
         @Deprecated("Deprecated in API 33")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            val bytes = c.value
+            handleNotification(c, c.value ?: return)
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+            handleNotification(c, value)
+        }
+
+        private fun handleNotification(c: BluetoothGattCharacteristic, bytes: ByteArray) {
             diagnosticBle("NOTIFY", c.uuid, bytes)
             if (c.uuid != HR_MEASUREMENT) return
             if (bytes.size < 2) return
@@ -789,6 +897,7 @@ class MainActivity : Activity() {
 
     private fun startBatteryPolling(g: BluetoothGatt) {
         batteryHandler.post {
+            if (gatt !== g) return@post
             batteryHandler.removeCallbacks(batteryPoll)
             if (g.getService(BAND_BATTERY_SERVICE_UUID)?.getCharacteristic(BAND_BATTERY_LEVEL_UUID) == null) {
                 battery.text = "Battery: --% (unsupported)"
@@ -814,8 +923,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        clearSubscriptions()
         batteryHandler.removeCallbacks(batteryPoll)
         gatt?.close()
+        gatt = null
         super.onDestroy()
     }
 }
