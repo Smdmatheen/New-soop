@@ -683,6 +683,12 @@ class MainActivity : Activity() {
     private fun diagnosticBle(event: String, uuid: UUID, data: ByteArray) {
         val hex = data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
         Log.d("SOOP_BLE_DIAG", "$event uuid=$uuid length=${data.size} data=$hex")
+        if (uuid == SoopProtocol.primaryCommand || uuid == SoopProtocol.primaryData ||
+            uuid == SoopProtocol.secondaryNotify) {
+            val frame = SoopProtocol.decodeCandidate(data)
+            Log.d("SOOP_BLE_DIAG", if (frame == null) "PROTOCOL unclassified frame"
+                else "PROTOCOL candidate group=${frame.group} command=${frame.command} payloadBytes=${frame.payload.size}")
+        }
     }
 
     private val callback = object : BluetoothGattCallback() {
@@ -708,6 +714,7 @@ class MainActivity : Activity() {
                     Log.d("SOOP_BLE_DIAG", "CHAR uuid=${characteristic.uuid} properties=${characteristic.properties}")
                 }
             }
+            Log.d("SOOP_BLE_DIAG", "PROTOCOL primaryPresent=${g.getService(SoopProtocol.primaryService) != null} secondaryPresent=${g.getService(SoopProtocol.secondaryService) != null}")
             val hr = g.getService(HR_SERVICE)?.getCharacteristic(HR_MEASUREMENT)
             val descriptor = hr?.getDescriptor(CCCD)
             if (hr == null || descriptor == null) {
