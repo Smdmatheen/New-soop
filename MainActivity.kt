@@ -208,6 +208,10 @@ class MainActivity : Activity() {
         page.addView(label("Summary", 32f, ink, true))
         status = label("Starting...", 14f, grey)
         page.addView(status)
+        page.addView(label("Manual sync (read-only test) ›", 16f, ink, true).apply {
+            setPadding(0, dp(12), 0, dp(12))
+            setOnClickListener { manualSync() }
+        })
         page.addView(label("Bluetooth diagnostics ›", 16f, ink, true).apply {
             setPadding(0, dp(12), 0, dp(12))
             setOnClickListener { openBleDiagnostics() }
@@ -706,7 +710,7 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
         }
         val scroll = ScrollView(this).apply { addView(body) }
-        AlertDialog.Builder(this).setTitle("Bluetooth diagnostics V7.2")
+        AlertDialog.Builder(this).setTitle("Bluetooth diagnostics V7.3")
             .setView(scroll).setPositiveButton("Close", null)
             .setNegativeButton("Copy") { _, _ ->
                 getSystemService(android.content.ClipboardManager::class.java)
@@ -789,7 +793,92 @@ class MainActivity : Activity() {
             return
         }
         clearSubscriptions()
+        readyGatt = g
         startBatteryPolling(g)
+    }
+
+    // Only standard/readable characteristics are requested until vendor commands are verified.
+    private val readQueue = java.util.ArrayDeque<BluetoothGattCharacteristic>()
+    private var activeRead: BluetoothGattCharacteristic? = null
+    private var readTimeout: Runnable? = null
+    private var readyGatt: BluetoothGatt? = null
+    private var readStarted = 0L
+
+    private fun clearReads() {
+        readTimeout?.let { batteryHandler.removeCallbacks(it) }
+        readTimeout = null
+        activeRead = null
+        readQueue.clear()
+        readyGatt = null
+    }
+
+    private fun manualSync() {
+        refreshHealth()
+        val g = gatt
+        if (g == null || readyGatt !== g || subscriptionGatt != null) {
+            rememberBle("SYNC unavailable: connection not ready")
+            openBleDiagnostics()
+            return
+        }
+        if (activeRead != null || readQueue.isNotEmpty()) {
+            rememberBle("SYNC busy; wait for current read")
+            openBleDiagnostics()
+            return
+        }
+        rememberBle("SYNC read-only; proprietary writes disabled pending verification")
+        val allowed = setOf(BAND_BATTERY_LEVEL_UUID,
+            UUID.fromString("00002a00-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("00002a38-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("0000fec9-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("0000fea1-0000-1000-8000-00805f9b34fb"),
+            UUID.fromString("0000fea2-0000-1000-8000-00805f9b34fb"))
+        g.services.flatMap { it.characteristics }.filter {
+            it.uuid in allowed && it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0
+        }.forEach { readQueue.addLast(it) }
+        if (readQueue.isEmpty()) rememberBle("SYNC no readable targets")
+        pumpReads(g)
+        openBleDiagnostics()
+    }
+
+    private fun pumpReads(g: BluetoothGatt) {
+        if (readyGatt !== g || gatt !== g || activeRead != null || subscriptionGatt != null) return
+        while (readQueue.isNotEmpty()) {
+            val c = readQueue.removeFirst()
+            activeRead = c
+            readStarted = android.os.SystemClock.elapsedRealtime()
+            rememberBle("TX READ uuid=${c.uuid}")
+            if (!g.readCharacteristic(c)) {
+                rememberBle("TX rejected uuid=${c.uuid}")
+                activeRead = null
+                continue
+            }
+            val timeout = Runnable {
+                if (readyGatt === g && activeRead === c) {
+                    rememberBle("RX timeout uuid=${c.uuid}; disconnecting")
+                    clearReads()
+                    g.disconnect()
+                }
+            }
+            readTimeout = timeout
+            batteryHandler.postDelayed(timeout, 10000L)
+            return
+        }
+        rememberBle("READ queue complete")
+    }
+
+    private fun finishRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, bytes: ByteArray, result: Int) {
+        batteryHandler.post {
+            if (readyGatt !== g || activeRead !== c) return@post
+            readTimeout?.let { batteryHandler.removeCallbacks(it) }
+            readTimeout = null
+            activeRead = null
+            rememberBle("RX READ uuid=${c.uuid} status=$result elapsedMs=${android.os.SystemClock.elapsedRealtime() - readStarted}")
+            if (result == BluetoothGatt.GATT_SUCCESS) {
+                diagnosticBle("RX", c.uuid, bytes)
+                if (c.uuid == BAND_BATTERY_LEVEL_UUID) acceptBattery(bytes)
+            }
+            pumpReads(g)
+        }
     }
 
     private val callback = object : BluetoothGattCallback() {
@@ -804,6 +893,7 @@ class MainActivity : Activity() {
                 batteryHandler.post {
                     if (gatt === g) {
                         clearSubscriptions()
+                        clearReads()
                         batteryHandler.removeCallbacks(batteryPoll)
                         battery.text = "Disconnected"
                         gatt = null
@@ -827,6 +917,7 @@ class MainActivity : Activity() {
             batteryHandler.post {
                 if (gatt !== g) return@post
                 clearSubscriptions()
+                clearReads()
                 batteryHandler.removeCallbacks(batteryPoll)
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     rememberBle("Service discovery failed status=$status")
@@ -862,14 +953,12 @@ class MainActivity : Activity() {
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) diagnosticBle("READ", characteristic.uuid, value)
-            if (characteristic.uuid == BAND_BATTERY_LEVEL_UUID && status == BluetoothGatt.GATT_SUCCESS) acceptBattery(value)
+            finishRead(g, characteristic, value.copyOf(), status)
         }
 
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.let { diagnosticBle("READ_LEGACY", characteristic.uuid, it) }
-            if (characteristic.uuid == BAND_BATTERY_LEVEL_UUID && status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.let { acceptBattery(it) }
+            finishRead(g, characteristic, characteristic.value?.copyOf() ?: byteArrayOf(), status)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -910,7 +999,9 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun readBattery(g: BluetoothGatt) {
         val c = g.getService(BAND_BATTERY_SERVICE_UUID)?.getCharacteristic(BAND_BATTERY_LEVEL_UUID) ?: return
-        if (!g.readCharacteristic(c)) battery.text = "Battery read unavailable; retrying"
+        if (readyGatt !== g || activeRead != null || readQueue.isNotEmpty()) return
+        readQueue.addLast(c)
+        pumpReads(g)
     }
 
     private fun acceptBattery(bytes: ByteArray) {
@@ -923,6 +1014,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        clearReads()
         clearSubscriptions()
         batteryHandler.removeCallbacks(batteryPoll)
         gatt?.close()
